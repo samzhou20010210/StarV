@@ -1,8 +1,24 @@
+#########################################################################
+##   This file is part of the StarV verifier                           ##
+##                                                                     ##
+##   Copyright (c) 2025 The StarV Team                                 ##
+##   License: BSD-3-Clause                                             ##
+##                                                                     ##
+##   Primary contacts: Hoang Dung Tran <dungtran@ufl.edu> (UF)         ##
+##                     Sung Woo Choi <sungwoo.choi@ufl.edu> (UF)       ##
+##                     Yuntao Li <yli17@ufl.edu> (UF)                  ##
+##                     Qing Liu <qliu1@ufl.edu> (UF)                   ##
+##                                                                     ##
+##   See CONTRIBUTORS for full author contacts and affiliations.       ##
+##   This program is licensed under the BSD 3‑Clause License; see the  ##
+##   LICENSE file in the root directory.                               ##
+#########################################################################
 """
 Star Class
 Dung Tran, 9/13/2022
 Update: 11/22/2024 (Sung Woo Choi)
 Update: 12/20/2024 (Sung Woo Choi, merging)
+Update: 09/16/2025 (Yuntao Li)
 """
 
 # !/usr/bin/python3
@@ -65,7 +81,7 @@ class Star(object):
                 assert len(d.shape) == 1, 'error: \
                 constraint vector should be a 1D numpy array'
                 assert V.shape[1] == C.shape[1] + 1, 'error: \
-                Inconsistency between basic matrix and constraint matrix'
+                Inconsistency between generator matrix and constraint matrix'
                 assert C.shape[0] == d.shape[0], 'error: \
                 Inconsistency between constraint matrix and constraint vector'
                 assert C.shape[1] == pred_lb.shape[0] and \
@@ -482,18 +498,50 @@ class Star(object):
             xmax[i] = self.getMax(index=map[i], lp_solver=lp_solver)
         return xmax
 
-    def getRanges(self, lp_solver='gurobi'):
-        """get lower bound and upper bound by solving LP"""
-
-        if lp_solver == 'estimate':
+    def getRanges(self, lp_solver='gurobi', RF=0.0, layer=None, delta=0.98):
+        """Get the lower and upper bound vectors of the state
+            Args:
+                lp_solver: linear programming solver. e.g.: 'gurobi', 'estimate', 'linprog'
+                RF: relaxation factor in [0.0, 1.0]
+        """
+        
+        if RF == 1.0:
             return self.estimateRanges()
+        
+        elif RF == 0.0:
+            if lp_solver == 'estimate':
+                return self.estimateRanges()
+            else:
+                l = self.getMins(np.arange(self.dim), lp_solver=lp_solver)
+                u = self.getMaxs(np.arange(self.dim), lp_solver=lp_solver)
+                return l, u
 
         else:
-            l = np.zeros(self.dim)
-            u = np.zeros(self.dim)
-            for i in range(0, self.dim):
-                l[i] = self.getMin(i, lp_solver)
-                u[i] = self.getMax(i, lp_solver)
+            assert RF > 0.0 and RF <= 1.0, \
+            'error: relaxation factor should be greater than 0.0 but less than or equal to 1.0'
+            l, u = self.estimateRanges()
+            n1 = round((1 - RF) * self.dim)
+            if layer in ['logsig', 'tansig']:
+                midx = np.argsort((u - l))[::-1]
+                midb = np.argwhere((l[midx] >= -delta) & (u[midx] <= delta))
+                
+                n2 = n1
+                check = midb.flatten().shape[0]
+                if n2 > check:
+                    n2 = check
+
+                mid = midx[midb[0:n2]]
+                l1 = self.getMins(mid)
+                u1 = self.getMaxs(mid)
+                l[mid] = l1
+                u[mid] = u1
+            else:
+                midx = np.argsort((u - l))[::-1]
+                mid = midx[0:n1]
+                l1 = self.getMins(mid)
+                u1 = self.getMaxs(mid)
+                l[mid] = l1
+                u[mid] = u1
             return l, u
     
         
@@ -537,7 +585,7 @@ class Star(object):
             x1 = c1 + V1 a1 in S1 (self) with P(a1) := C1 a1 <= d1
             x2 = c2 + V2 a2 in S2 (S)    with P(a2) := C2 a2 <= d2
 
-            x = x1 \cap x2
+            x = x1 \\cap x2
               = c1 + V1 a1 + 0 a2        with P'(a) = P'([a1, a2])
               = c2 + V2 a2 + 0 a1        with P'(a) = P'([a1, a2]),
             where
@@ -707,8 +755,10 @@ class Star(object):
 
         return new_pred_lb, new_pred_ub
 
-    def addConstraint(self, C, d):
-        """ Add a single constraint to a ProbStar, self & Cx <= d"""
+    def addConstraint(self, C, d, copy_=True, tighten_bounds=True):
+        """ Add a single constraint to a ProbStar, self & Cx <= d
+        Update: Yuntao Li, Date: 09/16/2025
+        """
 
         assert isinstance(C, np.ndarray) and len(C.shape) == 1, 'error: \
         constraint matrix should be 1D numpy array'
@@ -717,61 +767,144 @@ class Star(object):
         assert C.shape[0] == self.dim, 'error: \
         inconsistency between the constraint matrix and the probstar dimension'
 
-        v = np.matmul(C, self.V)
-        newC = v[1:self.nVars+1]
-        newd = d - v[0]
+        v = np.matmul(C, self.V)        # shape: (nVars+1,)
+        newC_row = v[1:self.nVars+1]
+        newd_rhs = d - v[0]
 
         if len(self.C) != 0:
-            self.C = np.vstack((newC, self.C))
-            self.d = np.concatenate([newd, self.d])
+            newC = np.vstack((newC_row, self.C))
+            newd = np.concatenate([newd_rhs, self.d])
             
         else:
-            self.C = newC.reshape(1, self.nVars)
-            self.d = newd
-        new_pred_lb, new_pred_ub = Star.updatePredicateRanges(newC, newd,
-                                                                  self.pred_lb,
-                                                                  self.pred_ub)
-        self.pred_lb = new_pred_lb
-        self.pred_ub = new_pred_ub
+            newC = newC_row.reshape(1, self.nVars)
+            newd = newd_rhs
 
-        return self
+        if tighten_bounds:
+            pred_lb_new, pred_ub_new = Star.updatePredicateRanges(newC_row, newd_rhs,
+                                                                    self.pred_lb,
+                                                                    self.pred_ub)
+        else:
+            pred_lb_new, pred_ub_new = self.pred_lb, self.pred_ub
+        return Star(self.V, newC, newd, pred_lb_new, pred_ub_new, copy_=copy_)
 
-    def addMultipleConstraints(self, C, d):
-        """ Add multiple constraint to a Star, self & Cx <= d"""
+    def addMultipleConstraints(self, C, d, copy_=True, tighten_bounds=True):
+        """ Add multiple constraint to a Star, self & Cx <= d
+        Update: Yuntao Li, Date: 09/16/2025
+        """
 
         assert isinstance(C, np.ndarray), 'error: constraint matrix should be a numpy array'
         assert isinstance(d, np.ndarray), 'error: constraint vector should be a numpy array'
         assert C.shape[0] == d.shape[0], 'error: inconsistency between \
         constraint matrix and constraint vector'
         assert len(d.shape) == 1, 'error: constraint vector should be a 1D numpy array'
+        m = C.shape[0]
         
-        if C.shape[0] == 1:
-            self.addConstraint(C, d)
+        T = np.matmul(C, self.V)            # shape: (m, nVars+1)
+        newC_rows = T[:, 1:self.nVars+1]    # shape: (m, nVars)
+        new_rhs = d - T[:, 0]             # shape: (m,)
+
+        if len(self.C) != 0:
+            newC = np.vstack((newC_rows, self.C))
+            newd = np.concatenate([new_rhs, self.d])
         else:
-            for i in range(0, C.shape[0]):
-                self.addConstraint(C[i, :], np.array([d[i]]))
+            newC = newC_rows
+            newd = new_rhs
+        
+        pred_lb_cur, pred_ub_cur = self.pred_lb, self.pred_ub
 
-        return self
+        if tighten_bounds:
+            for i in range(m):
+                pred_lb_cur, pred_ub_cur = Star.updatePredicateRanges(
+                    newC_rows[i, :], np.array([new_rhs[i]]),
+                    pred_lb_cur, pred_ub_cur
+                )
 
-    def resetRow(self, index):
-        """Reset a row with index"""
+        return Star(self.V, newC, newd, pred_lb_cur, pred_ub_cur, copy_=copy_)
+
+    def resetRow(self, index, copy_=True):
+        """Reset a row with index
+        Update: Yuntao Li, Date: 09/16/2025
+        """
 
         if index < 0 or index > self.dim - 1:
             raise Exception('error: invalid index, \
             should be between {} and {}'.format(0, self.dim - 1))
-        V = self.V
+        V = self.V.copy()
         V[index, :] = 0.0
-        S = Star(V, self.C, self.d, self.pred_lb, self.pred_ub)
-
-        return S
+        return Star(V, self.C, self.d, self.pred_lb, self.pred_ub, copy_=copy_)
     
-    def resetRows(self, map):
-        """Reset a row with a map of indexes"""
-
-        V = self.V
+    def resetRows(self, map, copy_=True):
+        """Reset a row with a map of indexes
+        Update: Yuntao Li, Date: 09/16/2025
+        """
+        for i in map: # Updated: Yuntao, 07/31/2025
+            if i < 0 or i > self.dim - 1:
+                raise Exception('error: invalid index, \
+                should be between {} and {}'.format(0, self.dim - 1))
+        if len(map) == 0:
+            raise Exception('error: map is empty, cannot reset rows')
+        V = self.V.copy()
         V[map, :] = 0.0
-        return Star(V, self.C, self.d, self.pred_lb, self.pred_ub)
-    
+        return Star(V, self.C, self.d, self.pred_lb, self.pred_ub, copy_=copy_)
+
+    def resetRowWithFactor(self, index, factor, copy_=True):
+        """Reset a row with index and factor
+        Author: Yuntao, Date: 07/31/2025
+        Update: Yuntao Li, Date: 09/16/2025
+        """
+
+        if index < 0 or index > self.dim - 1:
+            raise Exception('error: invalid index, \
+            should be between {} and {}'.format(0, self.dim - 1))
+        V = self.V.copy()
+        V[index, :] *= factor
+        return Star(V, self.C, self.d, self.pred_lb, self.pred_ub, copy_=copy_)
+
+    def resetRowsWithFactor(self, map, factor, copy_=True):
+        """Reset a row with a map of indexes and factor
+        Author: Yuntao, Date: 07/31/2025
+        Update: Yuntao Li, Date: 09/16/2025
+        """
+        for i in map:
+            if i < 0 or i > self.dim - 1:
+                raise Exception('error: invalid index, \
+                should be between {} and {}'.format(0, self.dim - 1))
+        if len(map) == 0:
+            raise Exception('error: map is empty, cannot reset rows')
+        V = self.V.copy()
+        V[map, :] *= factor
+        return Star(V, self.C, self.d, self.pred_lb, self.pred_ub, copy_=copy_)
+
+    def resetRowWithUpdatedCenter(self, index, new_c, copy_=True):
+        """Reset a row with index, and with new center
+        Author: Yuntao, Date: 07/31/2025
+        Update: Yuntao Li, Date: 09/16/2025
+        """
+
+        if index < 0 or index > self.dim - 1:
+            raise Exception('error: invalid index, \
+            should be between {} and {}'.format(0, self.dim - 1))
+        V = self.V.copy()
+        V[index, :] = 0.0
+        V[index, 0] = new_c
+        return Star(V, self.C, self.d, self.pred_lb, self.pred_ub, copy_=copy_)
+
+    def resetRowsWithUpdatedCenter(self, map, new_c, copy_=True):
+        """Reset a row with a map of indexes, and with new center
+        Author: Yuntao, Date: 07/31/2025
+        Update: Yuntao Li, Date: 09/16/2025
+        """
+        for i in map:
+            if i < 0 or i > self.dim - 1:
+                raise Exception('error: invalid index, \
+                should be between {} and {}'.format(0, self.dim - 1))
+        if len(map) == 0:
+            raise Exception('error: map is empty, cannot reset rows')
+        V = self.V.copy()
+        V[map, :] = 0.0
+        V[map, 0] = new_c
+        return Star(V, self.C, self.d, self.pred_lb, self.pred_ub, copy_=copy_)
+
     def sample(self, N):
         """
         Sample N points in the feasible Star set.
@@ -827,7 +960,7 @@ class Star(object):
             d = 0
         m.addConstr(C @ x <= d)
         Ae = sp.csr_matrix(self.V[:, 1:])
-        be = s - self.V[:, 0, None]
+        be = s - self.V[:, 0]
         m.addConstr(Ae @ x == be)
         m.optimize()
 
@@ -960,3 +1093,15 @@ class Star(object):
 
         new_d = d + np.dot(new_C, c)
         return pc.Polytope(new_C, new_d)
+    
+    def toImageStar(self, image_shape, copy_=True):
+        """Converts to ImageStar set representation"""
+        n = np.prod(image_shape)
+        assert len(image_shape) == 3, f'error: Number of dimensions of image_shape should be 3'
+        assert self.dim == n, f'error: Incompatible dimension, Star set with dim={self.dim} cannot be converted into ImageStar set with dim={image_shape}'
+
+        from StarV.set.imagestar import ImageStar
+
+        out_shape = image_shape + (self.nVars + 1, )
+        new_V = self.V.reshape(out_shape)
+        return ImageStar(new_V, self.C, self.d, self.pred_lb, self.pred_ub, copy_=copy_)
